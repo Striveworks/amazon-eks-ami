@@ -148,12 +148,24 @@ fi
 ###############################################################################
 sudo dnf install -y runc-${RUNC_VERSION}
 if [[ "$INSTALL_CONTAINERD_FROM_S3" == "true" ]]; then
-  aws s3 cp --region ${BINARY_BUCKET_REGION} s3://${BINARY_BUCKET_NAME}/containerd/containerd-${CONTAINERD_VERSION}.${MACHINE}.rpm ${WORKING_DIR}/containerd/
-  sudo dnf install -y ${WORKING_DIR}/containerd/containerd-${CONTAINERD_VERSION}.${MACHINE}.rpm
+  CONTAINERD_BINARIES=(
+    containerd
+    containerd-shim-runc-v2
+    ctr
+  )
+  for binary in "${CONTAINERD_BINARIES[@]}"; do
+    echo "Installing containerd from S3..."
+    aws s3 cp --region ${BINARY_BUCKET_REGION} s3://${BINARY_BUCKET_NAME}/containerd/${CONTAINERD_VERSION}/${MACHINE}/${binary} .
+    sudo chmod o+x $binary
+    sudo mv $binary /usr/bin/
+    # exclude containerd from yum.conf as versionlock doesn't work in this case
+    echo "exclude=containerd*" | sudo tee -a /etc/dnf/dnf.conf
+  done
+  sudo mkdir -p /var/lib/containerd
 else
   sudo dnf install -y containerd-${CONTAINERD_VERSION}
+  sudo dnf versionlock containerd-*
 fi
-sudo dnf versionlock containerd-*
 
 # generate and store containerd version in file /etc/eks/containerd-version.txt
 containerd --version | sudo tee /etc/eks/containerd-version.txt
@@ -208,7 +220,7 @@ for binary in ${BINARIES[*]}; do
     sudo wget $S3_URL_BASE/$binary.sha256
   fi
   sudo sha256sum -c $binary.sha256
-  sudo chmod +x $binary
+  sudo chmod o+x $binary
   sudo chown root:root $binary
   sudo mv $binary /usr/bin/
 done
@@ -234,7 +246,7 @@ else
   sudo wget "$S3_URL_BASE/$ECR_CREDENTIAL_PROVIDER_BINARY"
 fi
 
-sudo chmod +x $ECR_CREDENTIAL_PROVIDER_BINARY
+sudo chmod o+x $ECR_CREDENTIAL_PROVIDER_BINARY
 sudo mkdir -p /etc/eks/image-credential-provider
 sudo mv $ECR_CREDENTIAL_PROVIDER_BINARY /etc/eks/image-credential-provider/
 
@@ -242,7 +254,17 @@ sudo mv $ECR_CREDENTIAL_PROVIDER_BINARY /etc/eks/image-credential-provider/
 ### SOCI Snapshotter ##########################################################
 ###############################################################################
 
-sudo dnf install -y soci-snapshotter
+# dnf will still try to install containerd from Amazon Linux as a dependency,
+# and it will break because we explicitly exclude it in favor of our manual
+# version in order to version lock it. dnf doesn't recognize the locally
+# installed version.
+# Use `--disableexcludes=all` to allow downloading containerd RPM (but not installing it).
+# TODO consider installing a stub package that provides containerd so that we can
+# do this the normal way with dnf.
+SOCI_RPM_DIR=$(mktemp -d)
+sudo dnf install -y --downloadonly --downloaddir="${SOCI_RPM_DIR}" --disableexcludes=all soci-snapshotter
+# This will break if we need other deps besides containerd.
+sudo rpm -i --nodeps "${SOCI_RPM_DIR}/soci-snapshotter*.rpm"
 sudo systemctl enable soci-snapshotter.socket
 
 ################################################################################
